@@ -121,24 +121,135 @@ class TracingQueueItem:
         self.cookie = cookie
         self.otel_context = otel_context
 
+    def _sort_key(self) -> tuple[str, int]:
+        item = self.item
+        if isinstance(item, SerializedRunOperation):
+            # A run's post must leave the queue before its patch: a patch that
+            # reaches the server first creates an empty shell run, and the
+            # run's outputs, end time and token counts can then be lost.
+            op_rank = 0 if item.operation == "post" else 1
+        else:
+            op_rank = 2
+        return (self.priority, op_rank)
+
     def __lt__(self, other: TracingQueueItem) -> bool:
-        return (self.priority, self.item.__class__) < (
-            other.priority,
-            other.item.__class__,
-        )
+        return self._sort_key() < other._sort_key()
 
     def __eq__(self, other: object) -> bool:
-        return isinstance(other, TracingQueueItem) and (
-            self.priority,
-            self.item.__class__,
-        ) == (other.priority, other.item.__class__)
+        return (
+            isinstance(other, TracingQueueItem)
+            and self._sort_key() == other._sort_key()
+        )
+
+
+class RunOrderGate:
+    """Holds patch queue items until the matching post items have been sent.
+
+    Batches are drained and sent by several threads at once, so a patch that
+    shares its post's ``dotted_order`` priority can be sent before the post
+    when the two land in different batches. The server then applies the patch
+    to an empty shell run and the run's outputs, end time and token counts
+    never land. This gate tracks unacknowledged post items per run id. The
+    drain holds a patch aside only when its post is neither in the same batch
+    (where they would be combined) nor already sent; held patches are released
+    once every post item for the run has been reported finished via
+    :meth:`posts_finished` (success or failure — either way the patch is then
+    sent, never silently held forever). Items whose post never reaches the
+    queue are released by :meth:`release_all`.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._unacked_posts: dict[Any, int] = {}
+        self._held_patches: dict[Any, list[TracingQueueItem]] = {}
+
+    def register_posts(self, run_id: Any, count: int) -> None:
+        """Record ``count`` post queue items for ``run_id`` before enqueueing."""
+        if count <= 0:
+            return
+        with self._lock:
+            self._unacked_posts[run_id] = self._unacked_posts.get(run_id, 0) + count
+
+    def has_unacked_posts(self, run_id: Any) -> bool:
+        """Return True while post queue items for ``run_id`` are unsent."""
+        with self._lock:
+            return bool(self._unacked_posts.get(run_id))
+
+    def hold_items(self, items: list[TracingQueueItem]) -> None:
+        """Hold drained patch items until their runs' posts finish."""
+        with self._lock:
+            for item in items:
+                op = item.item
+                if isinstance(op, SerializedRunOperation):
+                    self._held_patches.setdefault(op.id, []).append(item)
+
+    def posts_finished(self, post_counts: dict[Any, int]) -> list[TracingQueueItem]:
+        """Mark post items finished; return held patches to enqueue now.
+
+        ``post_counts`` maps a run id to the number of its post queue items
+        whose batch send has completed (successfully or not).
+        """
+        to_release: list[TracingQueueItem] = []
+        with self._lock:
+            for run_id, count in post_counts.items():
+                remaining = self._unacked_posts.get(run_id)
+                if remaining is None:
+                    continue
+                remaining -= count
+                if remaining > 0:
+                    self._unacked_posts[run_id] = remaining
+                    continue
+                del self._unacked_posts[run_id]
+                held = self._held_patches.pop(run_id, None)
+                if held:
+                    to_release.extend(held)
+        return to_release
+
+    def release_all(self) -> list[TracingQueueItem]:
+        """Release every held patch, e.g. when flushing or shutting down."""
+        with self._lock:
+            to_release = [item for held in self._held_patches.values() for item in held]
+            self._held_patches.clear()
+            self._unacked_posts.clear()
+            return to_release
 
 
 def _tracing_thread_drain_queue(
-    tracing_queue: Queue, limit: int = 100, block: bool = True, max_size_bytes: int = 0
+    tracing_queue: Queue,
+    limit: int = 100,
+    block: bool = True,
+    max_size_bytes: int = 0,
+    gate: Optional[RunOrderGate] = None,
 ) -> list[TracingQueueItem]:
     next_batch: list[TracingQueueItem] = []
+    held_patches: list[TracingQueueItem] = []
+    batch_post_ids: set[Any] = set()
     current_size = 0
+
+    def _append(item: TracingQueueItem) -> bool:
+        """Add an item to the batch, or hold it back behind an unsent post.
+
+        Posts sort before their patches at equal priority, so a run's post is
+        always drained before its patch. A drained patch whose run still has
+        unsent posts therefore belongs to a later batch than its post; sending
+        it now could let a parallel thread deliver it first. Hold it in the
+        gate until the post's batch is confirmed. A patch whose post is in
+        this very batch stays: the two are combined into one post.
+        """
+        op = item.item
+        if (
+            gate is not None
+            and isinstance(op, SerializedRunOperation)
+            and op.operation == "patch"
+            and op.id not in batch_post_ids
+            and gate.has_unacked_posts(op.id)
+        ):
+            held_patches.append(item)
+            return False
+        next_batch.append(item)
+        if isinstance(op, SerializedRunOperation) and op.operation == "post":
+            batch_post_ids.add(op.id)
+        return True
 
     try:
         # wait 250ms for the first item, then
@@ -147,8 +258,7 @@ def _tracing_thread_drain_queue(
         # shorter drain timeout is used instead of non-blocking calls to
         # avoid creating too many small batches
         if item := tracing_queue.get(block=block, timeout=0.25):
-            next_batch.append(item)
-            if max_size_bytes > 0:
+            if _append(item) and max_size_bytes > 0:
                 current_size += item.item.calculate_serialized_size()
                 # If first item already exceeds limit, return just this item
                 if current_size > max_size_bytes:
@@ -161,8 +271,9 @@ def _tracing_thread_drain_queue(
             except Empty:
                 break
 
-            # Add the item first
-            next_batch.append(item)
+            # Add the item first (unless held behind an unsent post)
+            if not _append(item):
+                continue
 
             # Then check size limit AFTER adding the item
             if max_size_bytes > 0:
@@ -177,6 +288,10 @@ def _tracing_thread_drain_queue(
                 break
     except Empty:
         pass
+    finally:
+        if held_patches:
+            assert gate is not None
+            gate.hold_items(held_patches)
     return next_batch
 
 
@@ -334,35 +449,53 @@ def _tracing_thread_handle_batch(
                 group_ids = {item.item.id for item in group_batch}
                 group_ops = [op for op in ops if op.id in group_ids]
 
-            if use_multipart:
-                client._multipart_ingest_ops(
-                    group_ops,
-                    api_url=api_url,
-                    api_key=api_key,
-                    service_key=service_key,
-                    tenant_id=tenant_id,
-                    authorization=authorization,
-                    cookie=cookie,
-                )
-            else:
-                if any(isinstance(op, SerializedFeedbackOperation) for op in group_ops):
-                    logger.warning(
-                        "Feedback operations are not supported in non-multipart mode"
+            post_counts: dict[Any, int] = {}
+            for queue_item in group_batch:
+                queue_op = queue_item.item
+                if (
+                    isinstance(queue_op, SerializedRunOperation)
+                    and queue_op.operation == "post"
+                ):
+                    post_counts[queue_op.id] = post_counts.get(queue_op.id, 0) + 1
+
+            try:
+                if use_multipart:
+                    client._multipart_ingest_ops(
+                        group_ops,
+                        api_url=api_url,
+                        api_key=api_key,
+                        service_key=service_key,
+                        tenant_id=tenant_id,
+                        authorization=authorization,
+                        cookie=cookie,
                     )
-                    group_ops = [
-                        op
-                        for op in group_ops
-                        if not isinstance(op, SerializedFeedbackOperation)
-                    ]
-                client._batch_ingest_run_ops(
-                    cast(list[SerializedRunOperation], group_ops),
-                    api_url=api_url,
-                    api_key=api_key,
-                    service_key=service_key,
-                    tenant_id=tenant_id,
-                    authorization=authorization,
-                    cookie=cookie,
-                )
+                else:
+                    if any(
+                        isinstance(op, SerializedFeedbackOperation) for op in group_ops
+                    ):
+                        logger.warning(
+                            "Feedback operations are not supported in non-multipart "
+                            "mode"
+                        )
+                        group_ops = [
+                            op
+                            for op in group_ops
+                            if not isinstance(op, SerializedFeedbackOperation)
+                        ]
+                    client._batch_ingest_run_ops(
+                        cast(list[SerializedRunOperation], group_ops),
+                        api_url=api_url,
+                        api_key=api_key,
+                        service_key=service_key,
+                        tenant_id=tenant_id,
+                        authorization=authorization,
+                        cookie=cookie,
+                    )
+            finally:
+                # Success or failure, these post items are done: release any
+                # patches the run order gate held behind them.
+                if post_counts:
+                    client._finish_run_posts(post_counts)
 
     except Exception as e:
         logger.error(
@@ -644,7 +777,10 @@ def tracing_control_thread_func(client_ref: weakref.ref[Client]) -> None:
             or 0
         )
         if next_batch := _tracing_thread_drain_queue(
-            tracing_queue, limit=size_limit, max_size_bytes=max_batch_size
+            tracing_queue,
+            limit=size_limit,
+            max_size_bytes=max_batch_size,
+            gate=client._run_order_gate,
         ):
             if mode == "hybrid":
                 logger.debug("Handling batch in hybrid mode")
@@ -669,22 +805,37 @@ def tracing_control_thread_func(client_ref: weakref.ref[Client]) -> None:
     max_batch_size = (
         client._max_batch_size_bytes or batch_ingest_config.get("size_limit_bytes") or 0
     )
-    while next_batch := _tracing_thread_drain_queue(
-        tracing_queue, limit=size_limit, block=False, max_size_bytes=max_batch_size
-    ):
-        if mode == "hybrid":
-            logger.debug("Draining batch in hybrid mode")
-            _hybrid_tracing_thread_handle_batch(
-                client, tracing_queue, next_batch, use_multipart
-            )
-        elif mode == "otel":
-            logger.debug("Draining batch in otel mode")
-            _otel_tracing_thread_handle_batch(client, tracing_queue, next_batch)
-        else:
-            logger.debug("Draining batch in langsmith mode")
-            _tracing_thread_handle_batch(
-                client, tracing_queue, next_batch, use_multipart
-            )
+
+    def drain_remaining() -> None:
+        while next_batch := _tracing_thread_drain_queue(
+            tracing_queue,
+            limit=size_limit,
+            block=False,
+            max_size_bytes=max_batch_size,
+            gate=client._run_order_gate,
+        ):
+            if mode == "hybrid":
+                logger.debug("Draining batch in hybrid mode")
+                _hybrid_tracing_thread_handle_batch(
+                    client, tracing_queue, next_batch, use_multipart
+                )
+            elif mode == "otel":
+                logger.debug("Draining batch in otel mode")
+                _otel_tracing_thread_handle_batch(client, tracing_queue, next_batch)
+            else:
+                logger.debug("Draining batch in langsmith mode")
+                _tracing_thread_handle_batch(
+                    client, tracing_queue, next_batch, use_multipart
+                )
+
+    drain_remaining()
+    if client._run_order_gate is not None:
+        # Patches still held behind posts that never reported finished (e.g.
+        # their queue items were dropped) must go out too, or the runs' end
+        # times and token counts are lost.
+        for released_item in client._run_order_gate.release_all():
+            client._put_tracing_queue(released_item)
+        drain_remaining()
     logger.debug("Tracing control thread is shutting down")
 
 
@@ -899,7 +1050,10 @@ def _tracing_sub_thread_func(
             or 0
         )
         if next_batch := _tracing_thread_drain_queue(
-            tracing_queue, limit=size_limit, max_size_bytes=max_batch_size
+            tracing_queue,
+            limit=size_limit,
+            max_size_bytes=max_batch_size,
+            gate=client._run_order_gate,
         ):
             seen_successive_empty_queues = 0
 
@@ -926,7 +1080,11 @@ def _tracing_sub_thread_func(
         client._max_batch_size_bytes or batch_ingest_config.get("size_limit_bytes") or 0
     )
     while next_batch := _tracing_thread_drain_queue(
-        tracing_queue, limit=size_limit, block=False, max_size_bytes=max_batch_size
+        tracing_queue,
+        limit=size_limit,
+        block=False,
+        max_size_bytes=max_batch_size,
+        gate=client._run_order_gate,
     ):
         if mode == "hybrid":
             logger.debug("Sub-thread draining batch in hybrid mode")

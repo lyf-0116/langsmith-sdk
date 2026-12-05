@@ -23,6 +23,9 @@ class FakeClient:
     def _multipart_ingest_ops(self, ops, **kwargs):
         self.sends += 1
 
+    def _finish_run_posts(self, post_counts):
+        pass  # no run order gate on the fake; the real client releases patches
+
     def export_batch(self, run_ops, otel_context_map):
         pass  # the real exporter only builds spans in memory
 

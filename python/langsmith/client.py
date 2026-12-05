@@ -77,6 +77,7 @@ from langsmith._internal import (
 from langsmith._internal import _aiter as aitertools
 from langsmith._internal._backend_version import _check_backend_version
 from langsmith._internal._background_thread import (
+    RunOrderGate,
     TracingQueueItem,
 )
 from langsmith._internal._background_thread import (
@@ -1014,6 +1015,7 @@ class Client:
         "_write_api_urls",
         "_settings",
         "_manual_cleanup",
+        "_run_order_gate",
         "_atexit_handler",
         "_pyo3_client",
         "compressed_traces",
@@ -1454,6 +1456,11 @@ class Client:
             self.tracing_queue: Optional[PriorityQueue] = PriorityQueue(
                 maxsize=queue_maxsize
             )
+            # In otel-only mode queued runs are exported to OTEL, never posted
+            # to LangSmith, so there is no post for a patch to wait behind.
+            self._run_order_gate: Optional[RunOrderGate] = (
+                None if self._tracing_mode == "otel" else RunOrderGate()
+            )
 
             threading.Thread(
                 target=_tracing_control_thread_func,
@@ -1464,6 +1471,7 @@ class Client:
             ).start()
         else:
             self.tracing_queue = None
+            self._run_order_gate = None
 
         # Mount the HTTPAdapter with the retry configuration.
         adapter = _LangSmithHttpAdapter(
@@ -2559,8 +2567,11 @@ class Client:
         """Per-client tracing mode."""
         return self._tracing_mode
 
-    def _put_tracing_queue(self, item: TracingQueueItem) -> None:
-        """Put an item on the tracing queue, dropping if full."""
+    def _put_tracing_queue(self, item: TracingQueueItem) -> bool:
+        """Put an item on the tracing queue, dropping if full.
+
+        Returns True if the item was queued, False if it was dropped.
+        """
         assert self.tracing_queue is not None
         try:
             self.tracing_queue.put_nowait(item)
@@ -2568,6 +2579,21 @@ class Client:
             _log_tracing_drop(
                 f"tracing queue full (maxsize={self.tracing_queue.maxsize})"
             )
+            return False
+        return True
+
+    def _finish_run_posts(self, post_counts: dict[Any, int]) -> None:
+        """Report post queue items as sent (or failed); release held patches.
+
+        Called by the background thread once a batch containing post items has
+        completed its send attempt. Patches held behind those posts are put
+        back on the queue so they are never sent before their run's post.
+        """
+        gate = self._run_order_gate
+        if gate is None:
+            return
+        for released_item in gate.posts_finished(post_counts):
+            self._put_tracing_queue(released_item)
 
     def create_run(
         self,
@@ -2736,14 +2762,28 @@ class Client:
         several items. They share the payload's bytes but need separate objects:
         combine_serialized_queue_operations mutates the post op in place, per
         auth group.
+
+        Post items are registered with the run order gate, which holds back
+        this run's patches at drain time until every post item has been sent,
+        so a patch can never reach the server before its run's post when the
+        two land in different batches.
         """
         otel_context = (
             self._set_span_in_context(self._otel_trace.get_current_span())
             if self.otel_exporter is not None
             else None
         )
+        gate = self._run_order_gate
+        track_posts = (
+            gate is not None
+            and isinstance(op, SerializedRunOperation)
+            and op.operation == "post"
+        )
+        if track_posts:
+            assert gate is not None
+            gate.register_posts(op.id, len(auths))
         for index, auth in enumerate(auths):
-            self._put_tracing_queue(
+            queued = self._put_tracing_queue(
                 TracingQueueItem(
                     priority,
                     op if index == 0 else _duplicate_op(op),
@@ -2751,6 +2791,12 @@ class Client:
                     otel_context=otel_context,
                 )
             )
+            if not queued and track_posts:
+                # Dropped posts never report finished; count them now so
+                # held patches for this run are not stuck forever.
+                assert gate is not None
+                for released_item in gate.posts_finished({op.id: 1}):
+                    self._put_tracing_queue(released_item)
 
     def _compress_admitted(
         self, multipart_form: MultipartPartsAndContext, destinations: frozenset
@@ -4213,16 +4259,30 @@ class Client:
                     self._flush_run_ops_buffer()
 
         if self.tracing_queue is not None:
-            if deadline is None:
-                self.tracing_queue.join()
-            else:
-                # queue.Queue.join() has no timeout; wait on its condition directly.
-                with self.tracing_queue.all_tasks_done:
-                    while self.tracing_queue.unfinished_tasks:
-                        wait_for = deadline - time.monotonic()
-                        if wait_for <= 0:
-                            break
-                        self.tracing_queue.all_tasks_done.wait(wait_for)
+            tracing_queue = self.tracing_queue
+
+            def _wait_queue_drained() -> None:
+                if deadline is None:
+                    tracing_queue.join()
+                else:
+                    # queue.Queue.join() has no timeout; wait on its condition.
+                    with tracing_queue.all_tasks_done:
+                        while tracing_queue.unfinished_tasks:
+                            wait_for = deadline - time.monotonic()
+                            if wait_for <= 0:
+                                break
+                            tracing_queue.all_tasks_done.wait(wait_for)
+
+            _wait_queue_drained()
+            if self._run_order_gate is not None:
+                # Safety net: patches still held behind posts whose items were
+                # dropped or never reported finished must still go out, or the
+                # runs' end times and token counts are lost for good.
+                released = self._run_order_gate.release_all()
+                for item in released:
+                    self._put_tracing_queue(item)
+                if released:
+                    _wait_queue_drained()
 
         if self.compressed_traces is not None:
             remaining = (

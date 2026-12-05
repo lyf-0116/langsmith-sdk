@@ -117,6 +117,43 @@ def test_combine_serialized_queue_operations():
     ]
 
 
+def test_combine_serialized_queue_operations_split_batches():
+    """A patch in a later batch than its post stays a standalone patch.
+
+    combine only merges within one batch; when the post and the patch land in
+    different batches the patch must pass through unchanged. Cross-batch
+    ordering (post always sent first) is guaranteed by the run order gate in
+    the background thread, not by this function.
+    """
+    post = SerializedRunOperation(
+        operation="post",
+        id="id1",
+        trace_id="trace_id1",
+        _none=_orjson.dumps({"a": 1}),
+        inputs="inputs1",
+        outputs=None,
+        events=None,
+        attachments=None,
+    )
+    patch = SerializedRunOperation(
+        operation="patch",
+        id="id1",
+        trace_id="trace_id1",
+        _none=_orjson.dumps({"end_time": "2024-01-01T00:00:01Z"}),
+        inputs=None,
+        outputs="outputs1",
+        events=None,
+        attachments=None,
+    )
+
+    first_batch = combine_serialized_queue_operations([post])
+    second_batch = combine_serialized_queue_operations([patch])
+
+    assert first_batch == [post]
+    assert second_batch == [patch]
+    assert second_batch[0].operation == "patch"
+
+
 def test_serialize_feedback_dict_maps_retention_opt_out_for_queue() -> None:
     feedback_id = uuid.uuid4()
     trace_id = uuid.uuid4()
